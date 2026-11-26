@@ -1,4 +1,4 @@
-import base64, collections, io, logging, os, threading, time, uuid
+import base64, io, logging, os, time, uuid
 import requests
 from flask import Flask, g, jsonify, request
 from PIL import Image, UnidentifiedImageError
@@ -7,8 +7,6 @@ PROVIDER = os.getenv("VISION_PROVIDER", "anthropic")  # anthropic | groq
 MODEL = os.getenv("VISION_MODEL_ID", "claude-sonnet-5-5")
 API_KEY = os.environ["VISION_API_KEY"]  # fail fast if missing
 ACCESS_CODE = os.getenv("ACCESS_CODE", "")  # optional shared code for the pilot
-PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "6"))
-PER_DAY = int(os.getenv("RATE_LIMIT_PER_DAY", "150"))
 PROMPT_VERSION = "describe_v1"
 SYSTEM = (
     "You are Iris, the eyes of a blind person in Nigeria. Reply in at most three short "
@@ -22,7 +20,6 @@ app = Flask(__name__, static_folder="static", static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = 400 * 1024
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger("iris")
-hits, lock = collections.defaultdict(collections.deque), threading.Lock()
 
 
 def err(code, message, status):
@@ -37,18 +34,6 @@ def start():
 @app.get("/healthz")
 def healthz():
     return "ok"
-
-
-def limited(ip):
-    now = time.time()
-    with lock:
-        q = hits[ip]
-        while q and now - q[0] > 86400:
-            q.popleft()
-        if len(q) >= PER_DAY or sum(1 for t in q if now - t < 60) >= PER_MIN:
-            return True
-        q.append(now)
-    return False
 
 
 def clean_image(raw):
@@ -66,7 +51,7 @@ def call_vision(b64, question):
         r = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {API_KEY}"},
-            json={"model": MODEL, "max_tokens": 200, "messages": [
+            json={"model": MODEL, "max_tokens": 400, **({"reasoning_format": "hidden"} if "qwen" in MODEL else {}), "messages": [
                 {"role": "system", "content": SYSTEM},
                 {"role": "user", "content": [
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
@@ -90,9 +75,6 @@ def call_vision(b64, question):
 def describe():
     if ACCESS_CODE and request.headers.get("X-Access-Code") != ACCESS_CODE:
         return err("unauthorized", "Please enter your access code.", 401)
-    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "").split(",")[0].strip()
-    if limited(ip):
-        return err("rate_limited", "Too many requests. Please wait a moment and try again.", 429)
     f = request.files.get("image")
     if not f:
         return err("no_image", "I did not get a picture. Please try again.", 400)
