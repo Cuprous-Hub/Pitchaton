@@ -8,7 +8,7 @@ BASE = Path(__file__).resolve().parent
 PROVIDER = os.getenv("VISION_PROVIDER", "anthropic")  # anthropic | groq
 MODEL = os.getenv("VISION_MODEL_ID", "claude-sonnet-5-5")
 API_KEY = os.environ["VISION_API_KEY"]  # fail fast if missing
-ACCESS_CODE = os.getenv("ACCESS_CODE", "")  # optional shared code for the pilot
+ACCESS_CODE = os.getenv("ACCESS_CODE", "").strip()  # optional shared code for the pilot
 PROMPT_VERSION = "describe_v1"
 SYSTEM = (
     "You are Iris, the eyes of a blind person in Nigeria. Reply in at most three short "
@@ -89,8 +89,8 @@ def call_vision(b64, question):
 
 @app.post("/v1/describe")
 def describe():
-    if ACCESS_CODE and request.headers.get("X-Access-Code") != ACCESS_CODE:
-        return err("unauthorized", "Please enter your access code.", 401)
+    if ACCESS_CODE and request.headers.get("X-Access-Code", "").strip() != ACCESS_CODE:
+        return err("unauthorized", "That access code was not accepted. Please check it and try again.", 401)
     f = request.files.get("image")
     if not f:
         return err("no_image", "I did not get a picture. Please try again.", 400)
