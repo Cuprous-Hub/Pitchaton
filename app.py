@@ -1,8 +1,10 @@
 import base64, io, logging, os, time, uuid
+from pathlib import Path
 import requests
-from flask import Flask, g, jsonify, request
+from flask import Flask, Response, g, jsonify, request, send_from_directory
 from PIL import Image, UnidentifiedImageError
 
+BASE = Path(__file__).resolve().parent
 PROVIDER = os.getenv("VISION_PROVIDER", "anthropic")  # anthropic | groq
 MODEL = os.getenv("VISION_MODEL_ID", "claude-sonnet-5-5")
 API_KEY = os.environ["VISION_API_KEY"]  # fail fast if missing
@@ -16,19 +18,33 @@ SYSTEM = (
     "if they asked one. If unsure, say 'I'm not sure'. Never say a path is safe or clear."
 )
 
-app = Flask(__name__, static_folder="static", static_url_path="")
-app.config["MAX_CONTENT_LENGTH"] = 400 * 1024
+SW_JS = """const V = "iris-v1", SHELL = ["/", "/manifest.webmanifest", "/icon.svg"];
+self.addEventListener("install", e => e.waitUntil(caches.open(V).then(c => c.addAll(SHELL))));
+self.addEventListener("activate", e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V).map(k => caches.delete(k))))));
+self.addEventListener("fetch", e => {
+  if (e.request.method !== "GET" || new URL(e.request.url).pathname.startsWith("/v1/")) return;
+  e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
+});
+"""
+
+app = Flask(__name__, static_folder=None)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger("iris")
 
 
 def err(code, message, status):
-    return jsonify(code=code, message=message, request_id=g.rid), status
+    return jsonify(code=code, message=message, request_id=getattr(g, "rid", "")), status
 
 
 @app.before_request
 def start():
     g.rid = uuid.uuid4().hex[:12]
+
+
+@app.errorhandler(413)
+def too_big(_):
+    return err("too_big", "That picture is too large. Please try again.", 413)
 
 
 @app.get("/healthz")
@@ -95,4 +111,26 @@ def describe():
 
 @app.get("/")
 def index():
-    return app.send_static_file("index.html")
+    # Works whether the page is named index.html or "index (4).html", in the repo root or in static/
+    for folder in (BASE / "static", BASE):
+        exact = folder / "index.html"
+        matches = [exact] if exact.exists() else sorted(folder.glob("index*.html"))
+        if matches:
+            return send_from_directory(folder, matches[0].name)
+    return "index.html not found in the repository", 404
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return send_from_directory(BASE, "manifest.webmanifest", mimetype="application/manifest+json")
+
+
+@app.get("/icon.svg")
+def icon():
+    return send_from_directory(BASE, "icon.svg", mimetype="image/svg+xml")
+
+
+@app.get("/sw.js")
+def sw():
+    return Response(SW_JS, mimetype="application/javascript", headers={"Cache-Control": "no-cache"})
+    
