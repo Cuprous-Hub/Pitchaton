@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Iris</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg">
+<meta name="theme-color" content="#101828">
+<style>
+:root{--ink:#101828;--gold:#E3A21A;--paper:#F5F7FA}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--ink);color:var(--paper);font:20px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;padding:16px;gap:16px}
+h1{margin:0;font-size:1.4rem}
+#see{flex:1;min-height:55vh;border:6px solid var(--paper);border-radius:32px;background:var(--gold);color:var(--ink);font:700 2.2rem/1.2 system-ui,sans-serif;cursor:pointer}
+#ask{min-height:72px;border:3px solid var(--paper);border-radius:20px;background:transparent;color:var(--paper);font:600 1.3rem system-ui,sans-serif}
+button:focus-visible,input:focus-visible{outline:6px solid #fff;outline-offset:4px}
+button:disabled{opacity:.6}
+#out{min-height:3.5em;font-size:1.3rem}
+#code{display:none;min-height:56px;font-size:1.2rem;padding:8px;border-radius:12px;border:3px solid var(--paper)}
+video{position:absolute;width:1px;height:1px;opacity:0}
+small{opacity:.8}
+</style>
+</head>
+<body>
+<h1>Iris</h1>
+<button id="see" aria-label="Describe what is in front of me">What is in front of me?</button>
+<button id="ask" aria-label="Ask a question by voice">Ask a question</button>
+<input id="code" type="password" aria-label="Access code" placeholder="Access code">
+<p id="out" role="status" aria-live="polite"></p>
+<small>Iris assists. It never replaces your cane or guide dog.</small>
+<video id="cam" playsinline muted></video>
+<script>
+const $ = id => document.getElementById(id), out = $("out"), cam = $("cam");
+let ready = false, busy = false;
+function say(t) {
+  out.textContent = t;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(new SpeechSynthesisUtterance(t));
+}
+async function startCamera() {
+  if (ready) return true;
+  say("Iris needs your camera to see. Please tap allow.");
+  await new Promise(r => setTimeout(r, 3000));
+  try {
+    cam.srcObject = await navigator.mediaDevices.getUserMedia({video: {facingMode: "environment"}, audio: false});
+    await cam.play();
+    ready = true;
+  } catch (e) { say("I could not open the camera. Please allow camera access in your browser settings."); }
+  return ready;
+}
+async function describe(question) {
+  if (busy) return;
+  busy = true;
+  try {
+    if (!(await startCamera())) return;
+    await new Promise(r => setTimeout(r, 400));
+    const w = 1024, h = Math.round(w * cam.videoHeight / cam.videoWidth) || 768;
+    const c = document.createElement("canvas"); c.width = w; c.height = h;
+    c.getContext("2d").drawImage(cam, 0, 0, w, h);
+    const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.7));
+    const fd = new FormData(); fd.append("image", blob, "f.jpg");
+    if (question) fd.append("question", question);
+    say("Looking.");
+    const res = await fetch("/v1/describe", {method: "POST", body: fd, headers: {"X-Access-Code": localStorage.getItem("code") || ""}});
+    const j = await res.json();
+    if (res.status === 401) { $("code").style.display = "block"; $("code").focus(); }
+    say(j.text || j.message);
+  } catch (e) { say("I cannot connect right now. Please be careful and try again."); }
+  finally { busy = false; }
+}
+$("code").addEventListener("change", e => { localStorage.setItem("code", e.target.value); $("code").style.display = "none"; say("Code saved. Tap the big button."); });
+$("see").onclick = () => describe();
+$("ask").onclick = () => {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return say("Voice questions are not supported in this browser.");
+  const r = new SR(); r.lang = "en-NG";
+  r.onresult = e => describe(e.results[0][0].transcript);
+  r.onerror = () => say("I did not catch that. Please try again.");
+  say("Ask your question after the pause.");
+  setTimeout(() => r.start(), 1800);
+};
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js");
+</script>
+</body>
+</html>
