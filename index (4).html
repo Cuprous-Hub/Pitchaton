@@ -19,6 +19,7 @@ button:focus-visible,input:focus-visible{outline:6px solid #fff;outline-offset:4
 button:disabled{opacity:.6}
 #out{min-height:3.5em;font-size:1.3rem}
 #code{display:none;min-height:56px;font-size:1.2rem;padding:8px;border-radius:12px;border:3px solid var(--paper)}
+#save{display:none;min-height:56px;font:600 1.2rem system-ui,sans-serif;border-radius:12px;border:3px solid var(--paper);background:var(--gold);color:var(--ink)}
 video{position:absolute;width:1px;height:1px;opacity:0}
 small{opacity:.8}
 </style>
@@ -27,18 +28,21 @@ small{opacity:.8}
 <h1>Iris</h1>
 <button id="see" aria-label="Describe what is in front of me">What is in front of me?</button>
 <button id="ask" aria-label="Ask a question by voice">Ask a question</button>
-<input id="code" type="password" aria-label="Access code" placeholder="Access code">
+<input id="code" type="password" aria-label="Access code" placeholder="Access code" enterkeyhint="done">
+<button id="save" aria-label="Save access code">Save code</button>
 <p id="out" role="status" aria-live="polite"></p>
 <small>Iris assists. It never replaces your cane or guide dog.</small>
 <video id="cam" playsinline muted></video>
 <script>
 const $ = id => document.getElementById(id), out = $("out"), cam = $("cam");
 let ready = false, busy = false;
+
 function say(t) {
   out.textContent = t;
   speechSynthesis.cancel();
   speechSynthesis.speak(new SpeechSynthesisUtterance(t));
 }
+
 async function startCamera() {
   if (ready) return true;
   say("Iris needs your camera to see. Please tap allow.");
@@ -50,6 +54,7 @@ async function startCamera() {
   } catch (e) { say("I could not open the camera. Please allow camera access in your browser settings."); }
   return ready;
 }
+
 async function describe(question) {
   if (busy) return;
   busy = true;
@@ -65,12 +70,27 @@ async function describe(question) {
     say("Looking.");
     const res = await fetch("/v1/describe", {method: "POST", body: fd, headers: {"X-Access-Code": localStorage.getItem("code") || ""}});
     const j = await res.json();
-    if (res.status === 401) { $("code").style.display = "block"; $("code").focus(); }
+    if (res.status === 401) {
+      $("code").style.display = "block";
+      $("save").style.display = "block";
+      $("code").focus();
+    }
     say(j.text || j.message);
   } catch (e) { say("I cannot connect right now. Please be careful and try again."); }
   finally { busy = false; }
 }
-$("code").addEventListener("change", e => { localStorage.setItem("code", e.target.value); $("code").style.display = "none"; say("Code saved. Tap the big button."); });
+
+function saveCode() {
+  const v = $("code").value.trim();
+  if (!v) return;
+  localStorage.setItem("code", v);
+  $("code").style.display = "none";
+  $("save").style.display = "none";
+  say("Code saved. Tap the big button.");
+}
+$("code").addEventListener("keydown", e => { if (e.key === "Enter") saveCode(); });
+$("save").onclick = saveCode;
+
 $("see").onclick = () => describe();
 $("ask").onclick = () => {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -81,6 +101,7 @@ $("ask").onclick = () => {
   say("Ask your question after the pause.");
   setTimeout(() => r.start(), 1800);
 };
+
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js");
 </script>
 </body>
