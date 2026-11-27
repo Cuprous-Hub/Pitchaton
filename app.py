@@ -85,6 +85,7 @@ def purge():
     now = time.time()
     for k in [k for k, v in HELP.items() if now - v["t"] > HELP_TTL]:
         del HELP[k]
+    purge_calls()
 
 
 @app.get("/healthz")
@@ -251,6 +252,131 @@ def help_reply(rid):
             return err("taken", "Someone else already replied.", 409)
         v.update(status="answered", reply=text, volunteer=who, image=None)  # photo is deleted once answered
     log.info("help_answered rid=%s id=%s", g.rid, rid)
+    return jsonify(ok=True)
+
+
+# ---------- Live calls (WebRTC signalling only; audio and video go phone to phone) ----------
+
+CALLS = {}        # call id -> dict
+CALL_WAIT = 120   # seconds a call rings before it expires
+CALL_LIFE = 3600  # hard limit for any call record
+MAX_CALLS = 5
+
+
+def purge_calls():
+    """Drop stale call records. Call with LOCK held."""
+    now = time.time()
+    for k, v in list(CALLS.items()):
+        if (v["status"] == "waiting" and now - v["t"] > CALL_WAIT + 30) \
+                or now - v["t"] > CALL_LIFE \
+                or (v["status"] == "ended" and now - v["ended"] > 60):
+            del CALLS[k]
+
+
+def sdp_ok(d, kind):
+    return isinstance(d, dict) and d.get("type") == kind and isinstance(d.get("sdp"), str) and 0 < len(d["sdp"]) < 30000
+
+
+@app.get("/v1/ice")
+def ice():
+    bad = check_code()
+    if bad:
+        return bad
+    servers = [{"urls": "stun:stun.l.google.com:19302"}]
+    turn = [u.strip() for u in os.getenv("TURN_URLS", "").split(",") if u.strip()]
+    if turn:  # optional relay server, needed when phones are behind strict mobile networks
+        servers.append({"urls": turn, "username": os.getenv("TURN_USER", ""), "credential": os.getenv("TURN_PASS", "")})
+    return jsonify(iceServers=servers)
+
+
+@app.post("/v1/call")
+def call_create():
+    bad = check_code()
+    if bad:
+        return bad
+    offer = (request.get_json(silent=True) or {}).get("offer")
+    if not sdp_ok(offer, "offer"):
+        return err("bad_offer", "The call could not start. Please try again.", 400)
+    with LOCK:
+        purge()
+        if sum(1 for v in CALLS.values() if v["status"] == "waiting") >= MAX_CALLS:
+            return err("busy", "Volunteers are busy right now. Please try again in a moment.", 429)
+        cid = uuid.uuid4().hex[:10]
+        CALLS[cid] = {"t": time.time(), "status": "waiting", "offer": offer,
+                      "answer": None, "volunteer": None, "ended": 0}
+    log.info("call_started rid=%s id=%s", g.rid, cid)
+    return jsonify(id=cid)
+
+
+@app.get("/v1/call/open")
+def call_open():
+    bad = check_code()
+    if bad:
+        return bad
+    now = time.time()
+    with LOCK:
+        purge()
+        items = sorted(((k, v) for k, v in CALLS.items() if v["status"] == "waiting"), key=lambda kv: kv[1]["t"])
+        return jsonify(calls=[{"id": k, "age": int(now - v["t"])} for k, v in items])
+
+
+@app.post("/v1/call/<cid>/accept")
+def call_accept(cid):
+    bad = check_code()
+    if bad:
+        return bad
+    who = (request.form.get("volunteer") or "A volunteer").strip()[:40]
+    with LOCK:
+        purge()
+        v = CALLS.get(cid)
+        if not v:
+            return err("expired", "That call has ended.", 404)
+        if v["status"] != "waiting":
+            return err("taken", "Someone else already took this call.", 409)
+        v.update(status="accepted", volunteer=who)
+        offer = v["offer"]
+    log.info("call_accepted rid=%s id=%s", g.rid, cid)
+    return jsonify(offer=offer)
+
+
+@app.post("/v1/call/<cid>/answer")
+def call_answer(cid):
+    bad = check_code()
+    if bad:
+        return bad
+    answer = (request.get_json(silent=True) or {}).get("answer")
+    if not sdp_ok(answer, "answer"):
+        return err("bad_answer", "The call could not connect.", 400)
+    with LOCK:
+        v = CALLS.get(cid)
+        if not v or v["status"] != "accepted":
+            return err("expired", "That call has ended.", 404)
+        v["answer"] = answer
+    return jsonify(ok=True)
+
+
+@app.get("/v1/call/<cid>")
+def call_status(cid):
+    bad = check_code()
+    if bad:
+        return bad
+    with LOCK:
+        purge()
+        v = CALLS.get(cid)
+        if not v:
+            return jsonify(status="expired")
+        return jsonify(status=v["status"], answer=v["answer"], volunteer=v["volunteer"])
+
+
+@app.post("/v1/call/<cid>/end")
+def call_end(cid):
+    bad = check_code()
+    if bad:
+        return bad
+    with LOCK:
+        v = CALLS.get(cid)
+        if v and v["status"] != "ended":
+            v.update(status="ended", ended=time.time(), offer=None, answer=None)
     return jsonify(ok=True)
 
 
