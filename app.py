@@ -1,4 +1,4 @@
-import base64, io, logging, os, threading, time, uuid
+import base64, io, logging, math, os, secrets, threading, time, uuid
 from pathlib import Path
 import requests
 from flask import Flask, Response, g, jsonify, request, send_from_directory
@@ -86,6 +86,7 @@ def purge():
     for k in [k for k, v in HELP.items() if now - v["t"] > HELP_TTL]:
         del HELP[k]
     purge_calls()
+    purge_meets()
 
 
 @app.get("/healthz")
@@ -377,6 +378,261 @@ def call_end(cid):
         v = CALLS.get(cid)
         if v and v["status"] != "ended":
             v.update(status="ended", ended=time.time(), offer=None, answer=None)
+    return jsonify(ok=True)
+
+
+# ---------- Where am I, and meeting a volunteer in person ----------
+# Locations live only in memory, are never logged, and are deleted when a meet ends.
+
+MEETS = {}
+MEET_WAIT = 600    # seconds a request waits for a volunteer
+MEET_LIFE = 7200   # hard limit for any meet record
+MAX_MEETS = 5
+MAX_TRIES = 5      # wrong code guesses allowed
+
+
+def num(v, lo, hi):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if lo <= x <= hi else None  # NaN and infinity fail this test
+
+
+def parse_pos(d):
+    lat, lon = num(d.get("lat"), -90, 90), num(d.get("lon"), -180, 180)
+    if lat is None or lon is None:
+        return None
+    return {"lat": lat, "lon": lon, "acc": num(d.get("acc"), 0, 100000) or 0, "t": time.time()}
+
+
+def dist_m(a, b):
+    p1, p2 = math.radians(a["lat"]), math.radians(b["lat"])
+    dl = math.radians(b["lon"] - a["lon"])
+    h = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * 6371000 * math.asin(min(1.0, math.sqrt(h)))
+
+
+def purge_meets():
+    """Drop stale meet records. Call with LOCK held."""
+    now = time.time()
+    for k, v in list(MEETS.items()):
+        if (v["status"] == "waiting" and now - v["t"] > MEET_WAIT) \
+                or now - v["t"] > MEET_LIFE \
+                or (v["status"] in ("met", "ended") and now - v["ended"] > 60):
+            del MEETS[k]
+
+
+def place_text(j):
+    a = j.get("address") or {}
+    road = a.get("road") or a.get("pedestrian") or a.get("footway") or a.get("path")
+    name = j.get("name") if j.get("name") and j.get("name") != road else None
+    area = [x for x in (a.get("suburb") or a.get("neighbourhood") or a.get("quarter") or a.get("village") or a.get("hamlet"),
+                        a.get("city") or a.get("town") or a.get("municipality") or a.get("county"),
+                        a.get("state")) if x]
+    seen = set()
+    area = [x for x in area if not (x.lower() in seen or seen.add(x.lower()))]
+    parts = []
+    if name:
+        parts.append("near " + name)
+    if road:
+        parts.append("on " + road)
+    if area:
+        parts.append("in " + ", ".join(area))
+    return "You are " + ", ".join(parts) + "." if parts else ""
+
+
+def acc_text(acc):
+    if not acc:
+        return ""
+    s = " Your phone's location is accurate to about %d metres." % (int(round(acc / 10.0) * 10) or 10)
+    if acc > 100:
+        s += " That is not very precise. Moving to open sky and trying again may help."
+    return s
+
+
+@app.get("/v1/whereami")
+def whereami():
+    bad = check_code()
+    if bad:
+        return bad
+    pos = parse_pos(request.args)
+    if not pos:
+        return err("bad_position", "I could not read your location. Please try again.", 400)
+    text = ""
+    try:
+        r = requests.get(
+            "https://nominatim.openstreetmap.org/reverse",
+            params={"format": "jsonv2", "lat": pos["lat"], "lon": pos["lon"], "zoom": 18, "addressdetails": 1, "accept-language": "en"},
+            headers={"User-Agent": "IrisPilot/1.0 (%s)" % os.getenv("CONTACT_EMAIL", "pilot")},
+            timeout=6)
+        r.raise_for_status()
+        text = place_text(r.json())
+    except (requests.RequestException, ValueError):
+        log.warning("geocode_failed rid=%s", g.rid)
+    if not text:
+        text = "I could not find a street name for this spot."
+    return jsonify(text=text + acc_text(pos["acc"]), request_id=g.rid)
+
+
+def meet_role(v, token):
+    if token and token == v["utoken"]:
+        return "user"
+    if token and v["vtoken"] and token == v["vtoken"]:
+        return "volunteer"
+    return None
+
+
+@app.post("/v1/meet")
+def meet_create():
+    bad = check_code()
+    if bad:
+        return bad
+    pos = parse_pos(request.get_json(silent=True) or {})
+    if not pos:
+        return err("bad_position", "I could not read your location. Please try again.", 400)
+    with LOCK:
+        purge()
+        if sum(1 for v in MEETS.values() if v["status"] == "waiting") >= MAX_MEETS:
+            return err("busy", "Volunteers are busy right now. Please try again in a moment.", 429)
+        mid, tok = uuid.uuid4().hex[:10], secrets.token_hex(8)
+        MEETS[mid] = {"t": time.time(), "status": "waiting", "user": pos, "vol": None, "utoken": tok,
+                      "vtoken": None, "code": "%04d" % secrets.randbelow(10000), "volunteer": None,
+                      "org": None, "tries": 0, "ended": 0}
+    log.info("meet_requested rid=%s id=%s", g.rid, mid)
+    return jsonify(id=mid, token=tok)
+
+
+@app.get("/v1/meet/open")
+def meet_open():
+    bad = check_code()
+    if bad:
+        return bad
+    vpos = parse_pos(request.args)  # optional: the volunteer's own position
+    now = time.time()
+    with LOCK:
+        purge()
+        items = []
+        for k, v in MEETS.items():
+            if v["status"] != "waiting":
+                continue
+            item = {"id": k, "age": int(now - v["t"]), "distance": None}
+            if vpos:  # coarse on purpose: the exact spot is shown only to the volunteer who accepts
+                item["distance"] = int(round(dist_m(vpos, v["user"]) / 500.0) * 500)
+            items.append(item)
+        items.sort(key=lambda i: (i["distance"] is None, i["distance"] or 0, -i["age"]))
+        return jsonify(meets=items)
+
+
+@app.post("/v1/meet/<mid>/accept")
+def meet_accept(mid):
+    bad = check_code()
+    if bad:
+        return bad
+    vol = VOLUNTEERS.get(request.form.get("vid", ""))
+    if not vol:
+        return err("not_registered", "Please sign up again so Iris knows who you are.", 403)
+    vpos = parse_pos(request.form)
+    if not vpos:
+        return err("bad_position", "Please share your location first.", 400)
+    with LOCK:
+        purge()
+        v = MEETS.get(mid)
+        if not v:
+            return err("expired", "That request has ended.", 404)
+        if v["status"] != "waiting":
+            return err("taken", "Someone else already accepted this request.", 409)
+        tok = secrets.token_hex(8)
+        v.update(status="accepted", volunteer=vol["name"], org=vol["org"], vtoken=tok, vol=vpos)
+        u = v["user"]
+        out = {"token": tok, "code": v["code"], "user": {"lat": u["lat"], "lon": u["lon"], "acc": u["acc"]},
+               "distance": int(dist_m(vpos, u))}
+    log.info("meet_accepted rid=%s id=%s", g.rid, mid)
+    return jsonify(out)
+
+
+@app.get("/v1/meet/<mid>")
+def meet_status(mid):
+    bad = check_code()
+    if bad:
+        return bad
+    now = time.time()
+    with LOCK:
+        purge()
+        v = MEETS.get(mid)
+        if not v:
+            return jsonify(status="expired")
+        role = meet_role(v, request.args.get("token", ""))
+        if not role:
+            return err("forbidden", "Not allowed.", 403)
+        out = {"status": v["status"], "volunteer": v["volunteer"], "org": v["org"], "distance": None}
+        if v["user"] and v["vol"]:
+            out["distance"] = int(dist_m(v["user"], v["vol"]))
+        if role == "volunteer":
+            out["code"] = v["code"]
+            u = v["user"]
+            out["user"] = {"lat": u["lat"], "lon": u["lon"], "acc": u["acc"], "age": int(now - u["t"])} if u else None
+        return jsonify(out)
+
+
+@app.post("/v1/meet/<mid>/location")
+def meet_location(mid):
+    bad = check_code()
+    if bad:
+        return bad
+    d = request.get_json(silent=True) or {}
+    pos = parse_pos(d)
+    if not pos:
+        return err("bad_position", "Bad position.", 400)
+    with LOCK:
+        v = MEETS.get(mid)
+        if not v or v["status"] not in ("waiting", "accepted"):
+            return err("expired", "That request has ended.", 404)
+        role = meet_role(v, str(d.get("token", "")))
+        if role == "user":
+            v["user"] = pos
+        elif role == "volunteer":
+            v["vol"] = pos
+        else:
+            return err("forbidden", "Not allowed.", 403)
+    return jsonify(ok=True)
+
+
+@app.post("/v1/meet/<mid>/verify")
+def meet_verify(mid):
+    """The person checks the code the volunteer says out loud. Only the volunteer's app shows it."""
+    bad = check_code()
+    if bad:
+        return bad
+    d = request.get_json(silent=True) or {}
+    code = "".join(ch for ch in str(d.get("code", "")) if ch.isdigit())
+    with LOCK:
+        v = MEETS.get(mid)
+        if not v or v["status"] != "accepted":
+            return err("expired", "That request has ended.", 404)
+        if meet_role(v, str(d.get("token", ""))) != "user":
+            return err("forbidden", "Not allowed.", 403)
+        if v["tries"] >= MAX_TRIES:
+            return err("locked", "Too many wrong codes. Do not go with this person. Cancel and ask again.", 429)
+        if not secrets.compare_digest(code, v["code"]):
+            v["tries"] += 1
+            return jsonify(ok=False, left=MAX_TRIES - v["tries"])
+        name, org = v["volunteer"], v["org"]
+        v.update(status="met", ended=time.time(), user=None, vol=None)  # stop sharing locations
+    log.info("meet_verified rid=%s id=%s", g.rid, mid)
+    return jsonify(ok=True, volunteer=name, org=org)
+
+
+@app.post("/v1/meet/<mid>/end")
+def meet_end(mid):
+    bad = check_code()
+    if bad:
+        return bad
+    d = request.get_json(silent=True) or {}
+    with LOCK:
+        v = MEETS.get(mid)
+        if v and meet_role(v, str(d.get("token", ""))) and v["status"] not in ("ended", "met"):
+            v.update(status="ended", ended=time.time(), user=None, vol=None)
     return jsonify(ok=True)
 
 
