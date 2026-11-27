@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Iris</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg">
+<meta name="theme-color" content="#101828">
+<style>
+:root{--ink:#101828;--ink2:#1b2638;--gold:#E3A21A;--paper:#F5F7FA;--mute:#aab4c4}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:var(--ink);color:var(--paper);font:18px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.app{max-width:640px;min-height:100vh;min-height:100dvh;margin:0 auto;padding:16px;display:flex;flex-direction:column;gap:14px}
+header{display:flex;align-items:center;gap:12px}
+header img{width:46px;height:46px;border-radius:12px}
+h1{margin:0;font-size:1.6rem;line-height:1.1}
+header p{margin:2px 0 0;color:var(--mute);font-size:.9rem}
+button{font-family:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent}
+#see{flex:1;min-height:250px;border:6px solid var(--paper);border-radius:32px;background:var(--gold);color:var(--ink);font:800 2.2rem/1.2 system-ui,sans-serif;padding:16px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.btn{min-height:76px;border:3px solid var(--paper);border-radius:20px;background:var(--ink2);color:var(--paper);font:600 1.1rem/1.25 system-ui,sans-serif;padding:8px 10px}
+.btn.accent{border-color:var(--gold);color:var(--gold)}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:6px solid #fff;outline-offset:4px}
+#outwrap{background:var(--ink2);border-radius:20px;padding:16px;display:flex;flex-direction:column;gap:10px}
+#out{margin:0;min-height:3.6em;font-size:1.3rem}
+#repeat{align-self:flex-start;min-height:48px;border:2px solid var(--mute);border-radius:14px;background:transparent;color:var(--paper);font:600 1rem system-ui,sans-serif;padding:6px 16px}
+.opt{display:flex;align-items:center;gap:12px;font-size:1.05rem;min-height:48px}
+.opt input{width:28px;height:28px;accent-color:var(--gold)}
+#code{display:none;min-height:56px;font-size:1.2rem;padding:8px 12px;border-radius:12px;border:3px solid var(--paper)}
+#save{display:none;min-height:56px;font:600 1.2rem system-ui,sans-serif;border-radius:12px;border:3px solid var(--paper);background:var(--gold);color:var(--ink)}
+.vol{display:block;text-align:center;text-decoration:none;color:var(--gold);border:3px dashed var(--gold);border-radius:20px;padding:16px;font-weight:600}
+small{color:var(--mute)}
+video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <img src="/icon.svg" alt="">
+    <div><h1>Iris</h1><p>Your eyes, wherever you go.</p></div>
+  </header>
+
+  <button id="see" aria-label="Describe what is in front of me">What is in front of me?</button>
+
+  <div class="row">
+    <button id="read" class="btn" aria-label="Read the text I am pointing at">Read text</button>
+    <button id="naira" class="btn" aria-label="Identify a Naira note">Naira note</button>
+    <button id="ask" class="btn" aria-label="Ask a question by voice">Ask a question</button>
+    <button id="help" class="btn accent" aria-label="Ask a volunteer to look and reply">Ask a volunteer</button>
+  </div>
+
+  <div id="outwrap">
+    <p id="out" role="status" aria-live="polite">Tap the big button to hear what is in front of you.</p>
+    <button id="repeat" aria-label="Repeat the last answer">Repeat</button>
+  </div>
+
+  <label class="opt"><input type="checkbox" id="pcm"> Reply in Pidgin</label>
+
+  <input id="code" type="password" aria-label="Access code" placeholder="Access code" enterkeyhint="done">
+  <button id="save" aria-label="Save access code">Save code</button>
+
+  <a class="vol" href="/volunteer">Want to help someone see? Become a volunteer</a>
+  <small>Iris assists. It never replaces your cane or guide dog.</small>
+  <video id="cam" playsinline muted></video>
+</div>
+
+<script>
+const $ = id => document.getElementById(id), out = $("out"), cam = $("cam");
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let ready = false, busy = false, last = "";
+
+function say(t) {
+  last = t;
+  out.textContent = t;
+  try {
+    speechSynthesis.cancel();
+    speechSynthesis.speak(new SpeechSynthesisUtterance(t));
+  } catch (e) {}
+}
+
+function api(path, opts = {}) {
+  opts.headers = Object.assign({}, opts.headers, {"X-Access-Code": localStorage.getItem("code") || ""});
+  return fetch(path, opts);
+}
+
+function handle(res, j) {
+  if (res.status === 401) {
+    $("code").style.display = "block";
+    $("save").style.display = "block";
+    $("code").focus();
+  }
+  say((j && j.message) || "Something went wrong. Please try again.");
+}
+
+async function startCamera() {
+  if (ready) return true;
+  say("Iris needs your camera to see. Please tap allow.");
+  await sleep(2000);
+  try {
+    cam.srcObject = await navigator.mediaDevices.getUserMedia({video: {facingMode: "environment"}, audio: false});
+    await cam.play();
+    ready = true;
+  } catch (e) { say("I could not open the camera. Please allow camera access in your browser settings."); }
+  return ready;
+}
+
+async function frame() {
+  await sleep(300);
+  const w = 1024, h = Math.round(w * cam.videoHeight / cam.videoWidth) || 768;
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  c.getContext("2d").drawImage(cam, 0, 0, w, h);
+  return new Promise(r => c.toBlob(r, "image/jpeg", 0.7));
+}
+
+function listen() {
+  return new Promise(res => {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return res(null);
+    const r = new SR();
+    r.lang = "en-NG";
+    let done = false;
+    const fin = v => { if (!done) { done = true; res(v); } };
+    r.onresult = e => fin(e.results[0][0].transcript);
+    r.onerror = () => fin("");
+    r.onend = () => fin("");
+    setTimeout(() => { try { r.start(); } catch (e) { fin(""); } }, 1200);
+  });
+}
+
+async function describe({question = "", mode = "describe"} = {}) {
+  if (busy) return;
+  busy = true;
+  try {
+    if (!(await startCamera())) return;
+    const blob = await frame();
+    const fd = new FormData();
+    fd.append("image", blob, "f.jpg");
+    fd.append("mode", mode);
+    fd.append("lang", $("pcm").checked ? "pcm" : "en");
+    if (question) fd.append("question", question);
+    say(mode === "read" ? "Reading." : mode === "naira" ? "Checking the note." : "Looking.");
+    const res = await api("/v1/describe", {method: "POST", body: fd});
+    const j = await res.json();
+    if (res.ok) say(j.text); else handle(res, j);
+  } catch (e) { say("I cannot connect right now. Please be careful and try again."); }
+  finally { busy = false; }
+}
+
+async function askQuestion() {
+  if (busy) return;
+  say("Ask your question after the pause.");
+  const q = await listen();
+  if (q === null) return say("Voice questions are not supported in this browser.");
+  if (!q) return say("I did not catch that. Please try again.");
+  describe({question: q});
+}
+
+async function askVolunteer() {
+  if (busy) return;
+  let id;
+  busy = true;
+  try {
+    if (!(await startCamera())) return;
+    say("Ask your question after the pause, or stay quiet for a general description.");
+    const q = (await listen()) || "";
+    const blob = await frame();
+    const fd = new FormData();
+    fd.append("image", blob, "f.jpg");
+    fd.append("question", q || "Please describe what is in front of me.");
+    say("Asking a volunteer. Please wait.");
+    const res = await api("/v1/help", {method: "POST", body: fd});
+    const j = await res.json();
+    if (!res.ok) return handle(res, j);
+    id = j.id;
+  } catch (e) { return say("I cannot connect right now. Please try again."); }
+  finally { busy = false; }
+
+  const until = Date.now() + 120000;
+  while (Date.now() < until) {
+    await sleep(2500);
+    try {
+      const s = await (await api("/v1/help/" + id)).json();
+      if (s.status === "answered") return say((s.volunteer || "A volunteer") + " says: " + s.reply);
+      if (s.status === "expired") break;
+    } catch (e) {}
+  }
+  say("No volunteer answered yet. Please try again, or use the main button.");
+}
+
+function saveCode() {
+  const v = $("code").value.trim();
+  if (!v) return;
+  localStorage.setItem("code", v);
+  $("code").style.display = "none";
+  $("save").style.display = "none";
+  say("Code saved. Tap the big button.");
+}
+
+$("code").addEventListener("keydown", e => { if (e.key === "Enter") saveCode(); });
+$("save").onclick = saveCode;
+$("pcm").checked = localStorage.getItem("pcm") === "1";
+$("pcm").onchange = () => localStorage.setItem("pcm", $("pcm").checked ? "1" : "0");
+$("repeat").onclick = () => { if (last) say(last); };
+$("see").onclick = () => describe();
+$("read").onclick = () => describe({mode: "read"});
+$("naira").onclick = () => describe({mode: "naira"});
+$("ask").onclick = askQuestion;
+$("help").onclick = askVolunteer;
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js");
+</script>
+</body>
+</html>
