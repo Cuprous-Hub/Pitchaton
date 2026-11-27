@@ -37,6 +37,14 @@ button:focus-visible,input:focus-visible,a:focus-visible{outline:6px solid #fff;
 #callstatus{margin:0;font-size:1.4rem;min-height:3em}
 #mute{min-height:88px;border:3px solid var(--paper);border-radius:20px;background:var(--ink2);color:var(--paper);font:700 1.4rem system-ui,sans-serif}
 #end{flex:1;min-height:180px;border:6px solid var(--paper);border-radius:32px;background:#ff6b6b;color:var(--ink);font:800 2.2rem system-ui,sans-serif}
+#meetask,#meet{position:fixed;inset:0;z-index:11;background:var(--ink);display:flex;flex-direction:column;gap:14px;padding:16px;max-width:640px;margin:0 auto;overflow:auto}
+#meetask h2,#meet h2{margin:0;font-size:1.4rem}
+#meetstatus,#meetaskmsg{margin:0;font-size:1.3rem}
+#meetyes{min-height:120px;border:4px solid var(--gold);border-radius:28px;background:var(--gold);color:var(--ink);font:800 1.6rem system-ui,sans-serif}
+#meetno,#meetend{flex:1;min-height:140px;border:6px solid var(--paper);border-radius:32px;background:#ff6b6b;color:var(--ink);font:800 2rem system-ui,sans-serif}
+#verify{display:flex;flex-direction:column;gap:10px}
+#verify label{font-weight:600}
+#meetcode{min-height:64px;font-size:1.6rem;padding:8px 12px;border-radius:12px;border:3px solid var(--paper);letter-spacing:.3em;width:100%}
 [hidden]{display:none!important}
 small{color:var(--mute)}
 video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
@@ -56,6 +64,8 @@ video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
     <button id="naira" class="btn" aria-label="Identify a Naira note">Naira note</button>
     <button id="ask" class="btn" aria-label="Ask a question by voice">Ask a question</button>
     <button id="help" class="btn accent" aria-label="Send a photo and question to a volunteer, who replies in writing">Ask by photo</button>
+    <button id="where" class="btn" aria-label="Where am I? Hear your location">Where am I?</button>
+    <button id="meetbtn" class="btn accent" aria-label="Send a volunteer to meet you in person">Send someone to me</button>
     <button id="callbtn" class="btn accent wide" aria-label="Call a volunteer who can see through your camera and guide you by voice">Call a volunteer</button>
   </div>
 
@@ -80,6 +90,27 @@ video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
   <button id="mute" aria-pressed="false" aria-label="Mute your microphone">Mute</button>
   <button id="end" aria-label="End the call">End call</button>
   <small>The volunteer sees your camera and hears you. Calls are not recorded.</small>
+</div>
+
+<div id="meetask" hidden role="dialog" aria-modal="true" aria-label="Confirm sending a volunteer to you">
+  <h2>Send someone to me?</h2>
+  <p id="meetaskmsg">Iris will share your exact location with the one volunteer who accepts, so they can come and guide you. You can cancel at any time.</p>
+  <button id="meetyes" aria-label="Yes, send a volunteer to me">Yes, send someone</button>
+  <button id="meetno" aria-label="Cancel">Cancel</button>
+</div>
+
+<div id="meet" hidden role="dialog" aria-modal="true" aria-label="A volunteer is coming to meet you">
+  <h2>Volunteer coming</h2>
+  <p id="meetstatus" role="status" aria-live="polite"></p>
+  <div id="verify" hidden>
+    <label for="meetcode">Code the volunteer says to you</label>
+    <input id="meetcode" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="4-digit code">
+    <div class="row">
+      <button id="codevoice" class="btn" aria-label="Say the code out loud">Say the code</button>
+      <button id="codecheck" class="btn accent" aria-label="Check the code">Check code</button>
+    </div>
+  </div>
+  <button id="meetend" aria-label="Cancel and stop sharing my location">Cancel</button>
 </div>
 
 <script>
@@ -330,6 +361,146 @@ $("mute").onclick = () => {
   $("mute").setAttribute("aria-pressed", String(mute));
   say(mute ? "Muted." : "Microphone on.");
 };
+
+// ---- Where am I ----
+function getPos() {
+  return new Promise((res, rej) => {
+    if (!navigator.geolocation) return rej({code: 0});
+    navigator.geolocation.getCurrentPosition(p => res(p.coords), rej, {enableHighAccuracy: true, timeout: 15000, maximumAge: 0});
+  });
+}
+function geoError(e) {
+  say(e && e.code === 1
+    ? "Location is blocked. Please allow location access in your browser settings."
+    : "I could not find your location. Please move to an open area and try again.");
+}
+
+async function whereAmI() {
+  if (busy) return;
+  busy = true;
+  try {
+    say("Finding your location.");
+    let c;
+    try { c = await getPos(); } catch (e) { return geoError(e); }
+    const q = new URLSearchParams({lat: c.latitude, lon: c.longitude, acc: c.accuracy});
+    const res = await api("/v1/whereami?" + q);
+    const j = await res.json();
+    if (res.ok) say(j.text); else handle(res, j);
+  } catch (e) { say("I cannot connect right now. Please try again."); }
+  finally { busy = false; }
+}
+
+// ---- Send a volunteer to meet me in person ----
+let meetId = null, meetTok = null, meetWatch = null, lastSend = 0, lastDist = null, lastSpoke = 0;
+const JSON_H = {"Content-Type": "application/json"};
+
+function meetSay(t) { $("meetstatus").textContent = t; say(t); }
+
+function meetStop(msg) {
+  if (meetWatch !== null) { navigator.geolocation.clearWatch(meetWatch); meetWatch = null; }
+  const id = meetId, tk = meetTok;
+  meetId = meetTok = null;
+  $("meet").hidden = true; $("meetask").hidden = true; $("verify").hidden = true;
+  $("meetcode").value = "";
+  busy = false;
+  if (id) api("/v1/meet/" + id + "/end", {method: "POST", headers: JSON_H, body: JSON.stringify({token: tk})}).catch(() => {});
+  if (msg) say(msg);
+}
+
+function meetAsk() {
+  if (busy) return;
+  busy = true;
+  $("meetask").hidden = false;
+  $("meetno").focus();
+  say("Do you want me to send a volunteer to you? I will share your exact location with the volunteer who accepts. Tap the gold button to send someone, or the big red button to cancel.");
+}
+
+function sendLoc(c) {
+  if (!meetId || Date.now() - lastSend < 8000) return;
+  lastSend = Date.now();
+  api("/v1/meet/" + meetId + "/location", {method: "POST", headers: JSON_H,
+    body: JSON.stringify({token: meetTok, lat: c.latitude, lon: c.longitude, acc: c.accuracy})}).catch(() => {});
+}
+
+async function meetYes() {
+  $("meetask").hidden = true;
+  say("Finding your location.");
+  let c;
+  try { c = await getPos(); } catch (e) { busy = false; return geoError(e); }
+  try {
+    const res = await api("/v1/meet", {method: "POST", headers: JSON_H,
+      body: JSON.stringify({lat: c.latitude, lon: c.longitude, acc: c.accuracy})});
+    const j = await res.json();
+    if (!res.ok) { busy = false; return handle(res, j); }
+    meetId = j.id; meetTok = j.token; lastDist = null; lastSend = Date.now();
+    $("meet").hidden = false;
+    $("meetend").focus();
+    meetSay("Looking for a volunteer near you. Please wait. I will tell you when someone accepts.");
+    meetWatch = navigator.geolocation.watchPosition(p => sendLoc(p.coords), () => {}, {enableHighAccuracy: true, maximumAge: 5000});
+    const until = Date.now() + 600000;
+    let accepted = false;
+    while (meetId) {
+      await sleep(3000);
+      if (!meetId) return;
+      let s;
+      try { s = await (await api("/v1/meet/" + meetId + "?token=" + meetTok)).json(); } catch (e) { continue; }
+      if (!meetId) return;
+      if (s.status === "expired" || s.status === "ended")
+        return meetStop(accepted ? "The volunteer stopped the request." : "No volunteer accepted yet. Please try again, or use the call button.");
+      if (s.status === "accepted") {
+        if (!accepted) {
+          accepted = true;
+          $("verify").hidden = false;
+          meetSay(s.volunteer + (s.org ? " from " + s.org : "") + " is coming to you. When someone arrives, ask them for the code and check it here. Do not go with anyone who does not know the code.");
+        } else if (s.distance != null) {
+          const d = Math.round(s.distance / 100) * 100;
+          if (d !== lastDist && Date.now() - lastSpoke > 15000) {
+            lastDist = d; lastSpoke = Date.now();
+            meetSay(s.distance < 50 ? "The volunteer should be right next to you."
+              : "The volunteer is about " + (d >= 1000 ? (d / 1000).toFixed(1) + " kilometres" : d + " metres") + " away.");
+          }
+        }
+      }
+      if (!accepted && Date.now() > until)
+        return meetStop("No volunteer accepted yet. Please try again, or use the call button.");
+    }
+  } catch (e) { meetStop("I cannot connect right now. Please try again."); }
+}
+
+async function checkCode() {
+  const code = $("meetcode").value.replace(/\D/g, "");
+  if (code.length < 4) return say("Please enter the four digit code.");
+  if (!meetId) return;
+  try {
+    const res = await api("/v1/meet/" + meetId + "/verify", {method: "POST", headers: JSON_H, body: JSON.stringify({token: meetTok, code})});
+    const j = await res.json();
+    if (!res.ok) return meetSay(j.message || "Something went wrong. Please try again.");
+    if (j.ok) return meetStop("Code correct. " + j.volunteer + (j.org ? " from " + j.org : "") + " is your volunteer. Your location is no longer shared. Hold their elbow lightly and let them lead.");
+    meetSay("That code is wrong. Do not go with this person yet. Ask them again. You have " + j.left + " tries left.");
+  } catch (e) { say("I cannot connect right now. Please try again."); }
+}
+
+const DIGITS = {zero: 0, oh: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9};
+async function voiceCode() {
+  say("Say the four digit code after the pause.");
+  const t = await listen();
+  if (t === null) return say("Voice is not supported here. Please type the code.");
+  const digits = (t.toLowerCase().match(/\d|zero|oh|one|two|three|four|five|six|seven|eight|nine/g) || [])
+    .map(w => /\d/.test(w) ? w : DIGITS[w]).join("");
+  if (digits.length < 4) return say("I did not catch four digits. Please try again or type the code.");
+  $("meetcode").value = digits;
+  say("I heard " + digits.split("").join(" ") + ". Checking.");
+  checkCode();
+}
+
+$("where").onclick = whereAmI;
+$("meetbtn").onclick = meetAsk;
+$("meetyes").onclick = meetYes;
+$("meetno").onclick = () => { $("meetask").hidden = true; busy = false; say("Cancelled."); };
+$("meetend").onclick = () => meetStop("Cancelled. Your location is no longer shared.");
+$("codecheck").onclick = checkCode;
+$("codevoice").onclick = voiceCode;
+$("meetcode").addEventListener("keydown", e => { if (e.key === "Enter") checkCode(); });
 
 $("help").onclick = askVolunteer;
 
