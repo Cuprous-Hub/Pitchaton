@@ -40,6 +40,9 @@ input[type=text],input[type=tel],input[type=password],textarea{padding:12px;bord
 .q{margin:0;font-size:1.15rem;font-weight:600}
 .age{margin:0;color:var(--mute);font-size:.9rem}
 small,.muted{color:var(--mute)}
+video#rv{width:100%;max-height:50vh;border-radius:12px;background:#000;display:block}
+.danger{background:#ff6b6b;color:var(--ink)}
+.callcard{border:2px solid var(--gold)}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -79,6 +82,23 @@ small,.muted{color:var(--mute)}
   </section>
 
   <section id="help" role="tabpanel" aria-labelledby="tab-help" hidden>
+    <section id="callpanel" class="card" hidden aria-label="Live call" style="margin-bottom:16px">
+      <h2>Live call</h2>
+      <p id="callinfo" role="status">Connecting…</p>
+      <video id="rv" autoplay playsinline></video>
+      <div class="tabs">
+        <button class="tab" id="vmute" type="button" aria-pressed="false">Mute</button>
+        <button class="primary danger" id="vend" type="button">End call</button>
+      </div>
+      <ul class="muted">
+        <li>You see through their rear camera. Speak slowly and give one instruction at a time.</li>
+        <li>Say what is ahead and where to turn: "slightly left", "about five steps".</li>
+        <li>If you cannot tell, say so and ask them to stop. Never say a path is safe.</li>
+        <li>Calls are not recorded or stored.</li>
+      </ul>
+    </section>
+    <div id="calllist" style="display:flex;flex-direction:column;gap:12px;margin-bottom:16px"></div>
+    <p class="note" id="callnote" role="alert"></p>
     <div class="card">
       <h2>People who need a description</h2>
       <p class="muted" id="me"></p>
@@ -214,6 +234,135 @@ async function poll() {
     draw((await res.json()).requests);
   } catch (e) {}
 }
+
+// ---- Live calls ----
+const ICE_FALLBACK = [{urls: "stun:stun.l.google.com:19302"}];
+let vc = null, vstream = null, vcall = null, endTimer = null;
+const callEls = new Map();
+
+function gathered(p) {
+  return new Promise(res => {
+    if (p.iceGatheringState === "complete") return res();
+    const t = setTimeout(res, 4000);
+    p.addEventListener("icegatheringstatechange", () => {
+      if (p.iceGatheringState === "complete") { clearTimeout(t); res(); }
+    });
+  });
+}
+async function ice() {
+  try { const j = await (await fetch("/v1/ice", {headers: hdr()})).json(); return j.iceServers || ICE_FALLBACK; }
+  catch (e) { return ICE_FALLBACK; }
+}
+
+function drawCalls(list) {
+  const ids = new Set(list.map(c => c.id));
+  for (const [id, el] of callEls) if (!ids.has(id)) { el.remove(); callEls.delete(id); }
+  for (const c of list) {
+    if (!callEls.has(c.id)) {
+      const el = document.createElement("div"); el.className = "card callcard";
+      const p = document.createElement("p"); p.className = "q"; p.textContent = "Someone needs live guidance";
+      const a = document.createElement("p"); a.className = "age";
+      const b = document.createElement("button"); b.className = "primary"; b.type = "button"; b.textContent = "Answer call";
+      b.onclick = () => answerCall(c.id, b);
+      el.append(p, a, b);
+      callEls.set(c.id, el);
+      $("calllist").appendChild(el);
+    }
+    callEls.get(c.id).querySelector(".age").textContent = "Waiting " + ago(c.age);
+  }
+  document.title = list.length ? "(" + list.length + ") Live call · Iris" : "Iris Volunteers";
+}
+
+function clearCalls() {
+  for (const el of callEls.values()) el.remove();
+  callEls.clear();
+  document.title = "Iris Volunteers";
+}
+
+async function pollCalls() {
+  if (!me || $("help").hidden || vc) return;
+  try {
+    const res = await fetch("/v1/call/open", {headers: hdr()});
+    if (res.status === 401) { localStorage.removeItem("code"); showCode(); return; }
+    if (!res.ok) return;
+    drawCalls((await res.json()).calls);
+  } catch (e) {}
+}
+
+function endVolunteerCall(msg, notify = true) {
+  clearInterval(endTimer);
+  const id = vcall; vcall = null;
+  if (vstream) { vstream.getTracks().forEach(t => t.stop()); vstream = null; }
+  if (vc) { try { vc.close(); } catch (e) {} vc = null; }
+  $("rv").srcObject = null;
+  $("callpanel").hidden = true;
+  $("vmute").textContent = "Mute"; $("vmute").setAttribute("aria-pressed", "false");
+  if (id && notify) fetch("/v1/call/" + id + "/end", {method: "POST", headers: hdr()}).catch(() => {});
+  $("callnote").textContent = msg || "";
+  pollCalls();
+}
+
+async function answerCall(id, btn) {
+  if (vc) return;
+  btn.disabled = true;
+  $("callnote").textContent = "";
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}}); }
+  catch (e) { btn.disabled = false; $("callnote").textContent = "Please allow the microphone so you can talk to the person."; return; }
+  try {
+    const fd = new FormData();
+    fd.append("volunteer", me ? me.name : "A volunteer");
+    const res = await fetch("/v1/call/" + id + "/accept", {method: "POST", body: fd, headers: hdr()});
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      stream.getTracks().forEach(t => t.stop());
+      btn.disabled = false;
+      if (res.status === 401) { localStorage.removeItem("code"); showCode(); return; }
+      $("callnote").textContent = (res.status === 409 || res.status === 404) ? "Someone else took this call, or it ended." : (j.message || "Could not join the call.");
+      pollCalls();
+      return;
+    }
+    vstream = stream; vcall = id;
+    const p = vc = new RTCPeerConnection({iceServers: await ice()});
+    p.ontrack = e => { $("rv").srcObject = e.streams[0]; $("rv").play().catch(() => {}); };
+    p.onconnectionstatechange = () => {
+      if (vc !== p) return;
+      if (p.connectionState === "connected") $("callinfo").textContent = "Connected. Talk to the person now.";
+      if (p.connectionState === "failed") endVolunteerCall("The connection failed. Mobile networks can block calls.");
+    };
+    await p.setRemoteDescription(j.offer);
+    stream.getTracks().forEach(t => p.addTrack(t, stream));
+    await p.setLocalDescription(await p.createAnswer());
+    await gathered(p);
+    const r2 = await fetch("/v1/call/" + id + "/answer", {method: "POST",
+      headers: {...hdr(), "Content-Type": "application/json"},
+      body: JSON.stringify({answer: {type: p.localDescription.type, sdp: p.localDescription.sdp}})});
+    if (!r2.ok) throw new Error("answer");
+    clearCalls();
+    $("callinfo").textContent = "Connecting…";
+    $("callpanel").hidden = false;
+    endTimer = setInterval(async () => {
+      try {
+        const s = await (await fetch("/v1/call/" + vcall, {headers: hdr()})).json();
+        if (s.status === "ended" || s.status === "expired") endVolunteerCall("The caller ended the call. Thank you for helping.", false);
+      } catch (e) {}
+    }, 3000);
+  } catch (e) {
+    if (!vstream) stream.getTracks().forEach(t => t.stop());
+    endVolunteerCall("Could not connect the call. Please try again.");
+  }
+}
+
+$("vend").onclick = () => endVolunteerCall("Call ended. Thank you for helping.");
+$("vmute").onclick = () => {
+  if (!vstream) return;
+  const tracks = vstream.getAudioTracks();
+  const mute = tracks.length && tracks[0].enabled;
+  tracks.forEach(t => t.enabled = !mute);
+  $("vmute").textContent = mute ? "Unmute" : "Mute";
+  $("vmute").setAttribute("aria-pressed", String(mute));
+};
+setInterval(pollCalls, 2500);
 
 setInterval(poll, 4000);
 stats();
