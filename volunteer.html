@@ -99,6 +99,31 @@ video#rv{width:100%;max-height:50vh;border-radius:12px;background:#000;display:b
     </section>
     <div id="calllist" style="display:flex;flex-direction:column;gap:12px;margin-bottom:16px"></div>
     <p class="note" id="callnote" role="alert"></p>
+
+    <section id="meetsec" class="card" style="margin-bottom:16px">
+      <h2>In-person pick-ups</h2>
+      <p class="muted">Someone nearby asks to be met and guided on foot. You see roughly how far away they are. Their exact spot is shown only to the one volunteer who accepts.</p>
+      <button class="primary" id="geobtn" type="button">Share my location</button>
+      <p class="note" id="meetnote" role="alert"></p>
+      <div id="meetlist" style="display:flex;flex-direction:column;gap:12px"></div>
+      <p id="meetempty" class="muted">No pick-up requests right now.</p>
+    </section>
+
+    <section id="meetpanel" class="card" hidden aria-label="Active pick-up" style="margin-bottom:16px">
+      <h2>You are meeting someone</h2>
+      <p class="muted">Say this code out loud when you reach them. They check it on their phone, so they know you are the real volunteer.</p>
+      <p id="vcode" style="font-size:2.6rem;font-weight:800;letter-spacing:.3em;margin:0;color:var(--gold)" aria-label="Your secret code"></p>
+      <p id="meetinfo" role="status">Getting their location…</p>
+      <iframe id="meetmap" title="Map showing where the person is" style="width:100%;height:260px;border:0;border-radius:12px;background:#222" loading="lazy"></iframe>
+      <a id="meetdir" class="primary" style="display:flex;align-items:center;justify-content:center;text-decoration:none" target="_blank" rel="noopener">Open walking directions</a>
+      <button class="primary danger" id="meetfinish" type="button">End request</button>
+      <ul class="muted">
+        <li>Meet in the open. Tell someone you trust where you are going.</li>
+        <li>Walk up slowly and say your name first. Never grab them.</li>
+        <li>Let them hold your elbow, and tell them about steps, drains and turns before you reach them.</li>
+        <li>Their location stops being shared once they confirm your code.</li>
+      </ul>
+    </section>
     <div class="card">
       <h2>People who need a description</h2>
       <p class="muted" id="me"></p>
@@ -363,6 +388,136 @@ $("vmute").onclick = () => {
   $("vmute").setAttribute("aria-pressed", String(mute));
 };
 setInterval(pollCalls, 2500);
+
+// ---- In-person pick-ups ----
+let vpos = null, vwatch = null, meetV = null, meetVTimer = null, lastVSend = 0, mapKey = "";
+const meetEls = new Map();
+const JSON_H = {"Content-Type": "application/json"};
+
+function startGeo() {
+  if (!navigator.geolocation) { $("meetnote").textContent = "This browser cannot share location."; return; }
+  if (vwatch !== null) return;
+  vwatch = navigator.geolocation.watchPosition(p => {
+    vpos = {lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy};
+    $("geobtn").hidden = true;
+    $("meetnote").textContent = "";
+    if (meetV && Date.now() - lastVSend > 8000) {
+      lastVSend = Date.now();
+      fetch("/v1/meet/" + meetV.id + "/location", {method: "POST", headers: {...hdr(), ...JSON_H},
+        body: JSON.stringify({token: meetV.token, ...vpos})}).catch(() => {});
+    }
+  }, () => {
+    vwatch = null;
+    $("geobtn").hidden = false;
+    $("meetnote").textContent = "Location is blocked or unavailable. Please allow it in your browser settings.";
+  }, {enableHighAccuracy: true, maximumAge: 5000});
+}
+$("geobtn").onclick = startGeo;
+
+function distText(d) {
+  if (d == null) return "Distance unknown. Share your location to see it.";
+  if (d === 0) return "Very close, under 250 m away";
+  return d < 1000 ? "About " + d + " m away" : "About " + (d / 1000).toFixed(1) + " km away";
+}
+
+function drawMeets(list) {
+  const ids = new Set(list.map(m => m.id));
+  for (const [id, el] of meetEls) if (!ids.has(id)) { el.remove(); meetEls.delete(id); }
+  for (const m of list) {
+    if (!meetEls.has(m.id)) {
+      const el = document.createElement("div"); el.className = "card callcard";
+      const p = document.createElement("p"); p.className = "q"; p.textContent = "Someone wants to be met and guided";
+      const a = document.createElement("p"); a.className = "age";
+      const b = document.createElement("button"); b.className = "primary"; b.type = "button"; b.textContent = "I will go";
+      b.onclick = () => acceptMeet(m.id, b);
+      el.append(p, a, b);
+      meetEls.set(m.id, el);
+      $("meetlist").appendChild(el);
+    }
+    meetEls.get(m.id).querySelector(".age").textContent = distText(m.distance) + " · asked " + ago(m.age);
+  }
+  $("meetempty").hidden = meetEls.size > 0;
+}
+
+async function pollMeets() {
+  if (!me || $("help").hidden || meetV) return;
+  try {
+    const q = vpos ? "?" + new URLSearchParams({lat: vpos.lat, lon: vpos.lon}) : "";
+    const res = await fetch("/v1/meet/open" + q, {headers: hdr()});
+    if (res.status === 401) { localStorage.removeItem("code"); showCode(); return; }
+    if (!res.ok) return;
+    drawMeets((await res.json()).meets);
+  } catch (e) {}
+}
+
+function endMeet(msg, notify = true) {
+  clearInterval(meetVTimer);
+  const m = meetV; meetV = null; mapKey = "";
+  if (m && notify) fetch("/v1/meet/" + m.id + "/end", {method: "POST", headers: {...hdr(), ...JSON_H}, body: JSON.stringify({token: m.token})}).catch(() => {});
+  $("meetpanel").hidden = true;
+  $("meetsec").hidden = false;
+  $("meetmap").removeAttribute("src");
+  $("meetnote").textContent = msg || "";
+  pollMeets();
+}
+
+async function acceptMeet(id, btn) {
+  if (meetV) return;
+  if (!vpos) { $("meetnote").textContent = "Please tap Share my location first, so the person can hear how far away you are."; return; }
+  btn.disabled = true;
+  $("meetnote").textContent = "";
+  const fd = new FormData();
+  fd.append("vid", me ? me.id : "");
+  fd.append("lat", vpos.lat); fd.append("lon", vpos.lon); fd.append("acc", vpos.acc);
+  try {
+    const res = await fetch("/v1/meet/" + id + "/accept", {method: "POST", body: fd, headers: hdr()});
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      btn.disabled = false;
+      if (res.status === 401) { localStorage.removeItem("code"); showCode(); return; }
+      $("meetnote").textContent = (res.status === 409 || res.status === 404) ? "Someone else accepted this request, or it ended." : (j.message || "Could not accept.");
+      pollMeets();
+      return;
+    }
+    meetV = {id, token: j.token};
+    for (const el of meetEls.values()) el.remove();
+    meetEls.clear();
+    $("meetsec").hidden = true;
+    $("meetpanel").hidden = false;
+    $("vcode").textContent = j.code;
+    lastVSend = Date.now();
+    showUser(j.user, 0, j.distance);
+    meetVTimer = setInterval(updateMeet, 3000);
+  } catch (e) { btn.disabled = false; $("meetnote").textContent = "No connection. Please try again."; }
+}
+
+function showUser(u, age, dist) {
+  if (!u) return;
+  const lat = u.lat, lon = u.lon;
+  $("meetinfo").textContent = "About " + (dist >= 1000 ? (dist / 1000).toFixed(1) + " km" : dist + " m") + " from you. Their location was updated " + (age < 60 ? age + " seconds" : Math.floor(age / 60) + " min") + " ago, accurate to about " + Math.round(u.acc || 0) + " m.";
+  const key = lat.toFixed(4) + "," + lon.toFixed(4);
+  if (key !== mapKey) {
+    mapKey = key;
+    const d = 0.003;
+    $("meetmap").src = "https://www.openstreetmap.org/export/embed.html?bbox=" + [lon - d, lat - d * 0.7, lon + d, lat + d * 0.7].join(",") + "&layer=mapnik&marker=" + lat + "," + lon;
+    $("meetdir").href = "https://www.google.com/maps/dir/?api=1&travelmode=walking&destination=" + lat + "," + lon;
+  }
+}
+
+async function updateMeet() {
+  if (!meetV) return;
+  try {
+    const res = await fetch("/v1/meet/" + meetV.id + "?token=" + meetV.token, {headers: hdr()});
+    const s = await res.json();
+    if (!meetV) return;
+    if (s.status === "met") return endMeet("The person confirmed your code. Thank you for helping. Let them hold your elbow and tell them about steps and turns.", false);
+    if (s.status === "ended" || s.status === "expired") return endMeet("The request ended.", false);
+    showUser(s.user, s.user ? s.user.age : 0, s.distance == null ? 0 : s.distance);
+  } catch (e) {}
+}
+
+$("meetfinish").onclick = () => endMeet("Request ended. Thank you for helping.");
+setInterval(pollMeets, 3000);
 
 setInterval(poll, 4000);
 stats();
