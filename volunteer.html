@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Iris Volunteers</title>
+<link rel="icon" href="/icon.svg">
+<meta name="theme-color" content="#101828">
+<style>
+:root{--ink:#101828;--ink2:#1b2638;--gold:#E3A21A;--paper:#F5F7FA;--mute:#aab4c4}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:var(--ink);color:var(--paper);font:17px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:680px;margin:0 auto;padding:16px;display:flex;flex-direction:column;gap:16px}
+header{display:flex;align-items:center;gap:12px}
+header img{width:46px;height:46px;border-radius:12px}
+h1{margin:0;font-size:1.5rem;line-height:1.1}
+h2{margin:0 0 6px;font-size:1.15rem}
+header p{margin:2px 0 0;color:var(--mute);font-size:.9rem}
+a{color:var(--gold)}
+button,input,textarea{font-family:inherit;font-size:1rem}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible,textarea:focus-visible,a:focus-visible{outline:4px solid #fff;outline-offset:3px}
+.card{background:var(--ink2);border-radius:18px;padding:16px;display:flex;flex-direction:column;gap:10px}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tab{min-height:52px;border:2px solid var(--mute);border-radius:14px;background:transparent;color:var(--paper);font-weight:600}
+.tab[aria-selected="true"]{background:var(--gold);border-color:var(--gold);color:var(--ink)}
+label{display:flex;flex-direction:column;gap:4px;font-weight:600}
+input[type=text],input[type=tel],input[type=password],textarea{padding:12px;border-radius:12px;border:2px solid var(--mute);background:var(--ink);color:var(--paper);width:100%}
+.check{flex-direction:row;align-items:flex-start;gap:10px;font-weight:400}
+.check input{width:24px;height:24px;margin-top:2px;accent-color:var(--gold);flex:none}
+.primary{min-height:54px;border:0;border-radius:14px;background:var(--gold);color:var(--ink);font-weight:700;padding:0 20px}
+.primary:disabled{opacity:.6}
+.msg{margin:0;color:#ffb4b4;min-height:1.2em}
+.note{margin:0;color:#ffb4b4}
+.rules ul{margin:6px 0 0;padding-left:20px}
+.rules li{margin:4px 0}
+.banner{border:2px dashed var(--gold);border-radius:14px;padding:12px;font-size:.95rem}
+.card img.photo{width:100%;border-radius:12px;display:block;background:#000}
+.q{margin:0;font-size:1.15rem;font-weight:600}
+.age{margin:0;color:var(--mute);font-size:.9rem}
+small,.muted{color:var(--mute)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <header>
+    <img src="/icon.svg" alt="">
+    <div><h1>Iris Volunteers</h1><p id="stats">Be the eyes for someone nearby.</p></div>
+  </header>
+
+  <section id="codebox" class="card" hidden>
+    <label for="code">Pilot access code
+      <input id="code" type="password" placeholder="Enter the code you were given" enterkeyhint="done">
+    </label>
+    <button id="savecode" class="primary" type="button">Save code</button>
+  </section>
+
+  <div class="tabs" role="tablist" aria-label="Volunteer sections">
+    <button class="tab" role="tab" id="tab-join" aria-selected="true" aria-controls="join">Sign up</button>
+    <button class="tab" role="tab" id="tab-help" aria-selected="false" aria-controls="help">Help requests</button>
+  </div>
+
+  <section id="join" role="tabpanel" aria-labelledby="tab-join" class="card">
+    <h2>Become a volunteer</h2>
+    <p class="muted">A blind or low-vision person sends you a photo and a question. You reply with a short, clear description that Iris reads aloud to them.</p>
+    <div class="banner">Pilot notice: replies are spoken to a blind person. Please sign up only through a church, school, NGO or blind association you belong to.</div>
+    <form id="form" autocomplete="on">
+      <div class="card" style="padding:0;background:none">
+        <label>Your name <input type="text" name="name" autocomplete="name" maxlength="40" required></label>
+        <label>Phone number <input type="tel" name="phone" autocomplete="tel" maxlength="20" required></label>
+        <label>Church, school, NGO or association <input type="text" name="org" maxlength="80" required></label>
+        <label class="check"><input type="checkbox" id="agree" required> I will describe only what I can see, say so when I am not sure, and never tell someone a path is safe.</label>
+        <p class="msg" id="joinmsg" role="alert"></p>
+        <button class="primary" type="submit" id="join-btn">Sign me up</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="help" role="tabpanel" aria-labelledby="tab-help" hidden>
+    <div class="card">
+      <h2>People who need a description</h2>
+      <p class="muted" id="me"></p>
+      <p id="empty">No one needs help right now. This page checks again by itself.</p>
+    </div>
+    <div id="list" style="display:flex;flex-direction:column;gap:16px;margin-top:16px"></div>
+    <aside class="card rules" style="margin-top:16px">
+      <h2>How to reply well</h2>
+      <ul>
+        <li>Say what is directly ahead first, then left or right ("slightly left").</li>
+        <li>Mention people, vehicles, poles, open drains, steps and doors.</li>
+        <li>Read any visible text exactly.</li>
+        <li>If you cannot tell, say "I'm not sure". Never say a path is safe or clear.</li>
+        <li>Keep it to two or three short sentences.</li>
+      </ul>
+    </aside>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let me = null;
+try { me = JSON.parse(localStorage.getItem("volunteer") || "null"); } catch (e) {}
+const cards = new Map();
+const hdr = () => ({"X-Access-Code": localStorage.getItem("code") || ""});
+
+function showCode() { $("codebox").hidden = false; $("code").focus(); }
+function saveCode() {
+  const v = $("code").value.trim();
+  if (!v) return;
+  localStorage.setItem("code", v);
+  $("codebox").hidden = true;
+  $("joinmsg").textContent = "";
+}
+$("savecode").onclick = saveCode;
+$("code").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); saveCode(); } });
+if (!localStorage.getItem("code")) $("codebox").hidden = false;
+
+function show(which) {
+  const helpOn = which === "help";
+  $("join").hidden = helpOn;
+  $("help").hidden = !helpOn;
+  $("tab-join").setAttribute("aria-selected", String(!helpOn));
+  $("tab-help").setAttribute("aria-selected", String(helpOn));
+  if (helpOn) {
+    $("me").textContent = me ? "Replying as " + me.name + "." : "Please sign up first, then come back here.";
+    poll();
+  }
+}
+$("tab-join").onclick = () => show("join");
+$("tab-help").onclick = () => show("help");
+
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  const btn = $("join-btn");
+  btn.disabled = true;
+  $("joinmsg").textContent = "";
+  try {
+    const res = await fetch("/v1/volunteers", {method: "POST", body: new FormData($("form")), headers: hdr()});
+    const j = await res.json().catch(() => ({}));
+    if (res.status === 401) { localStorage.removeItem("code"); showCode(); $("joinmsg").textContent = j.message || "Please enter the access code."; return; }
+    if (!res.ok) { $("joinmsg").textContent = j.message || "Could not sign you up. Please try again."; return; }
+    me = {id: j.id, name: j.name};
+    localStorage.setItem("volunteer", JSON.stringify(me));
+    show("help");
+  } catch (err) {
+    $("joinmsg").textContent = "No connection. Please try again.";
+  } finally { btn.disabled = false; }
+};
+
+function ago(s) { return s < 60 ? s + " seconds ago" : Math.floor(s / 60) + " min ago"; }
+
+function makeCard(r) {
+  const el = document.createElement("article");
+  el.className = "card";
+  const img = document.createElement("img");
+  img.className = "photo";
+  img.alt = "Photo from the person asking for help";
+  img.src = "data:image/jpeg;base64," + r.image;
+  const q = document.createElement("p"); q.className = "q"; q.textContent = r.question;
+  const age = document.createElement("p"); age.className = "age";
+  const ta = document.createElement("textarea");
+  ta.rows = 3; ta.maxLength = 400;
+  ta.setAttribute("aria-label", "Your reply");
+  ta.placeholder = "Short, clear sentences. Say what is ahead first, then left or right.";
+  const btn = document.createElement("button");
+  btn.className = "primary"; btn.type = "button"; btn.textContent = "Send reply";
+  const note = document.createElement("p"); note.className = "note"; note.setAttribute("role", "alert");
+  btn.onclick = async () => {
+    const text = ta.value.trim();
+    if (!text) { note.textContent = "Please type a reply first."; return; }
+    btn.disabled = true; note.textContent = "";
+    const fd = new FormData();
+    fd.append("text", text);
+    fd.append("volunteer", me ? me.name : "A volunteer");
+    try {
+      const res = await fetch("/v1/help/" + r.id + "/reply", {method: "POST", body: fd, headers: hdr()});
+      const j = await res.json().catch(() => ({}));
+      if (res.status === 401) { localStorage.removeItem("code"); showCode(); btn.disabled = false; return; }
+      if (res.ok || res.status === 409 || res.status === 404) { el.remove(); cards.delete(r.id); $("empty").hidden = cards.size > 0; return; }
+      note.textContent = j.message || "Could not send. Please try again.";
+      btn.disabled = false;
+    } catch (e) { note.textContent = "No connection. Please try again."; btn.disabled = false; }
+  };
+  el.append(img, q, age, ta, btn, note);
+  return el;
+}
+
+function draw(list) {
+  const ids = new Set(list.map(r => r.id));
+  for (const [id, el] of cards) if (!ids.has(id)) { el.remove(); cards.delete(id); }
+  for (const r of list) {
+    if (!cards.has(r.id)) { const el = makeCard(r); cards.set(r.id, el); $("list").appendChild(el); }
+    cards.get(r.id).querySelector(".age").textContent = "Asked " + ago(r.age);
+  }
+  $("empty").hidden = cards.size > 0;
+}
+
+async function stats() {
+  try {
+    const j = await (await fetch("/v1/stats")).json();
+    $("stats").textContent = j.volunteers + " volunteer" + (j.volunteers === 1 ? "" : "s") + " signed up · " + j.waiting + " waiting for help";
+  } catch (e) {}
+}
+
+async function poll() {
+  stats();
+  if (!me || $("help").hidden) return;
+  try {
+    const res = await fetch("/v1/help/open", {headers: hdr()});
+    if (res.status === 401) { localStorage.removeItem("code"); showCode(); return; }
+    if (!res.ok) return;
+    draw((await res.json()).requests);
+  } catch (e) {}
+}
+
+setInterval(poll, 4000);
+stats();
+if (me) show("help");
+</script>
+</body>
+</html>
