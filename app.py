@@ -1,4 +1,4 @@
-import base64, io, logging, os, time, uuid
+import base64, io, logging, os, threading, time, uuid
 from pathlib import Path
 import requests
 from flask import Flask, Response, g, jsonify, request, send_from_directory
@@ -9,7 +9,7 @@ PROVIDER = os.getenv("VISION_PROVIDER", "anthropic")  # anthropic | groq
 MODEL = os.getenv("VISION_MODEL_ID", "claude-sonnet-5-5")
 API_KEY = os.environ["VISION_API_KEY"]  # fail fast if missing
 ACCESS_CODE = os.getenv("ACCESS_CODE", "").strip()  # optional shared code for the pilot
-PROMPT_VERSION = "describe_v1"
+PROMPT_VERSION = "describe_v2"
 SYSTEM = (
     "You are Iris, the eyes of a blind person in Nigeria. Reply in at most three short "
     "sentences written to be spoken aloud. Say what is directly ahead first, then left or "
@@ -17,6 +17,37 @@ SYSTEM = (
     "poles, open drains, steps, doors, signs and readable text. Answer the user's question "
     "if they asked one. If unsure, say 'I'm not sure'. Never say a path is safe or clear."
 )
+MODES = {
+    "describe": "",
+    "read": (
+        " Task: read aloud the readable text in the picture, such as signs, labels, medicine "
+        "boxes and menus, in reading order. You may use up to six short sentences for this "
+        "task. If there is no readable text, say so."
+    ),
+    "naira": (
+        " Task: identify any Nigerian Naira banknotes in the picture and say the denomination "
+        "of each. If you cannot clearly see a denomination, say 'I'm not sure' and ask the "
+        "user to hold the note flat and closer. Never guess an amount."
+    ),
+}
+DEFAULT_Q = {
+    "describe": "What is in front of me?",
+    "read": "Read the text I am pointing at.",
+    "naira": "Which Naira notes am I holding?",
+}
+LANGS = {"en": "", "pcm": " Reply in simple Nigerian Pidgin English."}
+
+# Pilot state lives in memory (one gunicorn worker, see Dockerfile). It resets on restart or redeploy.
+LOCK = threading.Lock()
+HELP = {}        # request id -> dict
+VOLUNTEERS = {}  # volunteer id -> dict
+HELP_TTL = 600   # seconds a request stays around
+MAX_OPEN = 10
+
+app = Flask(__name__, static_folder=None)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+log = logging.getLogger("iris")
 
 SW_JS = """const V = "iris-v1", SHELL = ["/", "/manifest.webmanifest", "/icon.svg"];
 self.addEventListener("install", e => e.waitUntil(caches.open(V).then(c => c.addAll(SHELL))));
@@ -26,11 +57,6 @@ self.addEventListener("fetch", e => {
   e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
 });
 """
-
-app = Flask(__name__, static_folder=None)
-app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
-logging.basicConfig(level=logging.INFO, format="%(message)s")
-log = logging.getLogger("iris")
 
 
 def err(code, message, status):
@@ -45,6 +71,20 @@ def start():
 @app.errorhandler(413)
 def too_big(_):
     return err("too_big", "That picture is too large. Please try again.", 413)
+
+
+def check_code():
+    """Return an error response if the pilot access code is wrong, else None."""
+    if ACCESS_CODE and request.headers.get("X-Access-Code", "").strip() != ACCESS_CODE:
+        return err("unauthorized", "That access code was not accepted. Please check it and try again.", 401)
+    return None
+
+
+def purge():
+    """Drop old help requests. Call with LOCK held."""
+    now = time.time()
+    for k in [k for k, v in HELP.items() if now - v["t"] > HELP_TTL]:
+        del HELP[k]
 
 
 @app.get("/healthz")
@@ -62,13 +102,13 @@ def clean_image(raw):
     return base64.b64encode(out.getvalue()).decode()
 
 
-def call_vision(b64, question):
+def call_vision(b64, question, system=SYSTEM):
     if PROVIDER == "groq":
         r = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {API_KEY}"},
             json={"model": MODEL, "max_tokens": 400, **({"reasoning_format": "hidden"} if "qwen" in MODEL else {}), "messages": [
-                {"role": "system", "content": SYSTEM},
+                {"role": "system", "content": system},
                 {"role": "user", "content": [
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
                     {"type": "text", "text": question}]}]},
@@ -78,7 +118,7 @@ def call_vision(b64, question):
     r = requests.post(
         "https://api.anthropic.com/v1/messages",
         headers={"x-api-key": API_KEY, "anthropic-version": "2023-06-01"},
-        json={"model": MODEL, "max_tokens": 200, "system": SYSTEM, "messages": [
+        json={"model": MODEL, "max_tokens": 300, "system": system, "messages": [
             {"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
                 {"type": "text", "text": question}]}]},
@@ -89,35 +129,152 @@ def call_vision(b64, question):
 
 @app.post("/v1/describe")
 def describe():
-    if ACCESS_CODE and request.headers.get("X-Access-Code", "").strip() != ACCESS_CODE:
-        return err("unauthorized", "That access code was not accepted. Please check it and try again.", 401)
+    bad = check_code()
+    if bad:
+        return bad
     f = request.files.get("image")
     if not f:
         return err("no_image", "I did not get a picture. Please try again.", 400)
-    question = (request.form.get("question") or "What is in front of me?")[:500]
+    mode = request.form.get("mode", "describe")
+    if mode not in MODES:
+        mode = "describe"
+    lang = request.form.get("lang", "en")
+    question = (request.form.get("question") or DEFAULT_Q[mode])[:500]
     try:
         b64 = clean_image(f.read())
     except (UnidentifiedImageError, OSError):
         return err("bad_image", "That picture could not be read. Please try again.", 400)
     t0 = time.time()
     try:
-        text = call_vision(b64, question)
+        text = call_vision(b64, question, SYSTEM + MODES[mode] + LANGS.get(lang, ""))
     except requests.RequestException:
         log.exception("vision_failed rid=%s", g.rid)
         return err("vision_unavailable", "I cannot see clearly right now. Please be careful and try again.", 503)
-    log.info("describe rid=%s prompt=%s model=%s ms=%d", g.rid, PROMPT_VERSION, MODEL, (time.time() - t0) * 1000)
+    log.info("describe rid=%s mode=%s prompt=%s model=%s ms=%d", g.rid, mode, PROMPT_VERSION, MODEL, (time.time() - t0) * 1000)
     return jsonify(text=text, request_id=g.rid)
+
+
+# ---------- Volunteers ----------
+
+@app.get("/v1/stats")
+def stats():
+    with LOCK:
+        purge()
+        waiting = sum(1 for v in HELP.values() if v["status"] == "open")
+        return jsonify(volunteers=len(VOLUNTEERS), waiting=waiting)
+
+
+@app.post("/v1/volunteers")
+def volunteer_signup():
+    bad = check_code()
+    if bad:
+        return bad
+    name = (request.form.get("name") or "").strip()[:40]
+    phone = (request.form.get("phone") or "").strip()[:20]
+    org = (request.form.get("org") or "").strip()[:80]
+    if not name or not phone or not org:
+        return err("missing", "Please fill in your name, phone number and organisation.", 400)
+    vid = uuid.uuid4().hex[:10]
+    with LOCK:
+        VOLUNTEERS[vid] = {"name": name, "phone": phone, "org": org, "t": time.time()}
+    log.info("volunteer_signup rid=%s id=%s", g.rid, vid)  # no personal details in logs
+    return jsonify(id=vid, name=name)
+
+
+@app.post("/v1/help")
+def help_create():
+    bad = check_code()
+    if bad:
+        return bad
+    f = request.files.get("image")
+    if not f:
+        return err("no_image", "I did not get a picture. Please try again.", 400)
+    try:
+        b64 = clean_image(f.read())
+    except (UnidentifiedImageError, OSError):
+        return err("bad_image", "That picture could not be read. Please try again.", 400)
+    question = (request.form.get("question") or "Please describe what is in front of me.")[:300]
+    with LOCK:
+        purge()
+        if sum(1 for v in HELP.values() if v["status"] == "open") >= MAX_OPEN:
+            return err("busy", "Volunteers are busy right now. Please try again in a moment.", 429)
+        rid = uuid.uuid4().hex[:10]
+        HELP[rid] = {"t": time.time(), "question": question, "image": b64,
+                     "status": "open", "reply": None, "volunteer": None}
+    return jsonify(id=rid)
+
+
+@app.get("/v1/help/open")
+def help_open():
+    bad = check_code()
+    if bad:
+        return bad
+    now = time.time()
+    with LOCK:
+        purge()
+        items = sorted(
+            ((k, v) for k, v in HELP.items() if v["status"] == "open"),
+            key=lambda kv: kv[1]["t"])
+        return jsonify(requests=[
+            {"id": k, "question": v["question"], "image": v["image"], "age": int(now - v["t"])}
+            for k, v in items])
+
+
+@app.get("/v1/help/<rid>")
+def help_status(rid):
+    bad = check_code()
+    if bad:
+        return bad
+    with LOCK:
+        purge()
+        v = HELP.get(rid)
+        if not v:
+            return jsonify(status="expired")
+        return jsonify(status=v["status"], reply=v["reply"], volunteer=v["volunteer"])
+
+
+@app.post("/v1/help/<rid>/reply")
+def help_reply(rid):
+    bad = check_code()
+    if bad:
+        return bad
+    text = (request.form.get("text") or "").strip()[:400]
+    who = (request.form.get("volunteer") or "A volunteer").strip()[:40]
+    if not text:
+        return err("empty", "Please type a reply first.", 400)
+    with LOCK:
+        purge()
+        v = HELP.get(rid)
+        if not v:
+            return err("expired", "That request has expired.", 404)
+        if v["status"] != "open":
+            return err("taken", "Someone else already replied.", 409)
+        v.update(status="answered", reply=text, volunteer=who, image=None)  # photo is deleted once answered
+    log.info("help_answered rid=%s id=%s", g.rid, rid)
+    return jsonify(ok=True)
+
+
+# ---------- Pages ----------
+
+def page(name):
+    stem = name.rsplit(".", 1)[0]
+    for folder in (BASE / "static", BASE):
+        if (folder / name).exists():
+            return send_from_directory(folder, name)
+        matches = sorted(folder.glob(stem + "*.html"))  # also finds names like "index (4).html"
+        if matches:
+            return send_from_directory(folder, matches[0].name)
+    return f"{name} not found in the repository", 404
 
 
 @app.get("/")
 def index():
-    # Works whether the page is named index.html or "index (4).html", in the repo root or in static/
-    for folder in (BASE / "static", BASE):
-        exact = folder / "index.html"
-        matches = [exact] if exact.exists() else sorted(folder.glob("index*.html"))
-        if matches:
-            return send_from_directory(folder, matches[0].name)
-    return "index.html not found in the repository", 404
+    return page("index.html")
+
+
+@app.get("/volunteer")
+def volunteer_page():
+    return page("volunteer.html")
 
 
 @app.get("/manifest.webmanifest")
@@ -133,4 +290,3 @@ def icon():
 @app.get("/sw.js")
 def sw():
     return Response(SW_JS, mimetype="application/javascript", headers={"Cache-Control": "no-cache"})
-    
